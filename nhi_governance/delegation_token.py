@@ -1,9 +1,10 @@
-"""Scoped HMAC-SHA256 human-to-AI-agent delegation warrant with strict privilege attenuation."""
+"""Scoped HMAC-SHA256 human-to-AI-agent delegation warrant using canonical JSON framing."""
 from dataclasses import dataclass
 import hashlib
 import hmac
+import json
 import time
-from typing import FrozenSet, Optional, Tuple
+from typing import Callable, FrozenSet, Optional, Set, Tuple
 
 
 @dataclass(frozen=True)
@@ -22,7 +23,28 @@ class DelegationAuthority:
     MAX_TTL_SECONDS = 3600
 
     def __init__(self, signing_key: str):
+        if not signing_key or not signing_key.strip():
+            raise ValueError("signing_key must be non-empty")
         self._key = signing_key.encode("utf-8")
+        self._revoked: Set[str] = set()
+
+    def revoke(self, warrant_id: str) -> None:
+        self._revoked.add(warrant_id)
+
+    @staticmethod
+    def _canonical_body(
+        warrant_id: str,
+        sponsor_id: str,
+        agent_id: str,
+        scopes: Tuple[str, ...],
+        purpose: str,
+        issued_at: int,
+        expires_at: int,
+    ) -> str:
+        return json.dumps(
+            [warrant_id, sponsor_id, agent_id, list(scopes), purpose, int(issued_at), int(expires_at)],
+            separators=(",", ":"),
+        )
 
     def _sign(self, body: str) -> str:
         return hmac.new(self._key, body.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -49,7 +71,7 @@ class DelegationAuthority:
         issued = int(time.time()) if now is None else now
         expires = issued + ttl_seconds
         ordered_scopes = tuple(sorted(requested_scopes))
-        body = f"{warrant_id}|{sponsor_id}|{agent_id}|{','.join(ordered_scopes)}|{purpose}|{issued}|{expires}"
+        body = self._canonical_body(warrant_id, sponsor_id, agent_id, ordered_scopes, purpose, issued, expires)
         sig = self._sign(body)
         return DelegationWarrant(
             warrant_id=warrant_id,
@@ -67,11 +89,26 @@ class DelegationAuthority:
         warrant: DelegationWarrant,
         required_scope: str,
         now: Optional[int] = None,
+        is_sponsor_active: Optional[Callable[[str], bool]] = None,
     ) -> Tuple[bool, str]:
+        if warrant.warrant_id in self._revoked:
+            return False, "Delegation warrant has been revoked"
+        if is_sponsor_active is not None and not is_sponsor_active(warrant.sponsor_id):
+            return False, "Human sponsor is no longer active (JML leaver/suspended)"
         current = int(time.time()) if now is None else now
+        if current < warrant.issued_at:
+            return False, "Delegation warrant not yet valid (future issued_at)"
         if current > warrant.expires_at:
             return False, "Delegation warrant expired"
-        body = f"{warrant.warrant_id}|{warrant.sponsor_id}|{warrant.agent_id}|{','.join(warrant.scopes)}|{warrant.purpose}|{warrant.issued_at}|{warrant.expires_at}"
+        body = self._canonical_body(
+            warrant.warrant_id,
+            warrant.sponsor_id,
+            warrant.agent_id,
+            warrant.scopes,
+            warrant.purpose,
+            warrant.issued_at,
+            warrant.expires_at,
+        )
         expected = self._sign(body)
         if not hmac.compare_digest(expected, warrant.signature):
             return False, "Invalid warrant signature"
